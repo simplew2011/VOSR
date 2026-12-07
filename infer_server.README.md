@@ -9,7 +9,8 @@
 - `POST /v1/files` 上传（或用服务器本地路径），`POST /v1/upscales`
   异步排队、串行推理。
 - 支持任务状态查询、取消、下载超分结果。
-- 视频可用 **帧级多卡并行**（`num_gpus`）：N 张卡各跑一段连续帧，再拼接；实测 2 卡约 1.4–1.7x、4 卡约 2.2–2.9x（视视频长度/分辨率而定，详见「多卡并行」）。
+- 视频可用 **帧级多卡并行**：服务启动时按 `--num-gpus` / `VOSR_NUM_GPUS` 把模型常驻到 N 张卡，
+  N 张卡各跑一段连续帧再拼接；实测 2 卡约 1.4–1.7x、4 卡约 2.2–2.9x（视视频长度/分辨率而定，详见「多卡并行」）。
 - 视频输出用 ffmpeg 编码（libx264 / h264_nvenc）并**保留原视频音轨**，保留原 FPS。
 - 逐帧独立超分（VOSR2模型原生无时序模块）：**输入 N 帧 → 输出 N 帧**。
 - 视频超分支持多图batch推理
@@ -26,7 +27,7 @@ export VOSR_API_KEY=sk-vosr-demo
 # 单卡
 CUDA_VISIBLE_DEVICES=3 python infer_server.py
 
-# 多卡（视频帧级并行）：暴露 4 张卡，并把默认帧级并行数设为 4
+# 多卡（视频帧级并行）：启动时把模型同时常驻到 4 张卡，视频按帧分给 4 卡
 CUDA_VISIBLE_DEVICES=3,4,5,6 VOSR_NUM_GPUS=4 python infer_server.py
 
 # 用命令行参数（会覆盖同名 VOSR_* 环境变量）
@@ -39,8 +40,9 @@ python infer_server.py --help        # 查看全部参数
 > 汇总最终生效的配置。
 
 
-首次启动加载模型（本机约 50s），看到 `runtime[0] ready: load_seconds=...` 与
-`Application startup complete` 后即可接受请求（`/health` 的 `resident` 变为 `true`）。
+首次启动加载模型（单卡本机约 50s；多卡会并行加载 GPU1..N-1 的 worker，耗时随卡数增加），
+看到 `runtime[0] ready: load_seconds=...`、多卡时的 `N GPU(s) resident; ready for requests`
+与 `Application startup complete` 后即可接受请求（`/health` 的 `resident` 变为 `true`）。
 
 ### 依赖
 
@@ -93,7 +95,7 @@ sageattention failed to import (broken env build); using a stub so diffusers imp
 | `--vae-tile-size` | `VOSR_VAE_TILE_SIZE` | `0` | 默认 VAE 分块（0/None=全图，更快；仅超大图 OOM 时设 >0） |
 | `--batch-size` | `VOSR_BATCH_SIZE` | `8` | 默认每批帧数（视频） |
 | `--seed` | `VOSR_SEED` | `42` | 默认随机种子（请求字段 `seed` 可覆盖） |
-| `--num-gpus` | `VOSR_NUM_GPUS` | `1` | 视频请求字段 `num_gpus` 的**默认值**（请求可覆盖）；**非常驻副本**，详见「多卡并行」 |
+| `--num-gpus` | `VOSR_NUM_GPUS` | `1` | 视频帧级并行卡数：启动时把模型**同时常驻**到 N 张卡（请求端不可覆盖），详见「多卡并行」 |
 | `--max-queue` | `VOSR_MAX_QUEUE` | `8` | 最大排队任务数 |
 | `--model-name` | `VOSR_MODEL_NAME` | `VOSR2-1.4B-OneStep` | `/v1/models` 报告的模型名 |
 | `--log-level` | `VOSR_LOG_LEVEL` | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
@@ -114,28 +116,28 @@ VOSR_PORT=18303 VOSR_NUM_GPUS=4 VOSR_DTYPE=bf16 VOSR_API_KEY=sk-vosr-demo python
 ... | INFO | vosr | config: host=0.0.0.0 port=18303 ... num_gpus=4 encoder=auto auth=True
 ```
 
-## 多卡并行（`num_gpus`）
+## 多卡并行（`--num-gpus` / `VOSR_NUM_GPUS`）
 
 ### 参数语义（重要）
 
-- `--num-gpus` / `VOSR_NUM_GPUS` **只设置「视频请求 `num_gpus` 的默认值」**，
-  **不会在启动时为每张卡常驻一份模型副本**。无论它设多大，启动时都**只在首张可见 GPU 上常驻一份模型**。
-- 请求体里的 `num_gpus` 优先级最高，覆盖启动默认值。
-- **实际生效卡数** = `min(请求 num_gpus（或启动默认）, 可见卡数)`。上限是**可见卡数**
-  （即 `CUDA_VISIBLE_DEVICES` 列出的卡数），**不是 `--num-gpus`**：
-  - 用 `CUDA_VISIBLE_DEVICES=3` 限成单卡 → 请求再写 `num_gpus>1` 也只会有 1 卡（被截断）。
-  - 只要卡可见，即使 `--num-gpus 1`，请求仍可用 `num_gpus>1` 覆盖为多卡。
-- **图片忽略 `num_gpus`**（单帧，始终单卡）。
+- 卡数**只由服务端启动参数决定**：`--num-gpus` / `VOSR_NUM_GPUS`。
+- **启动即常驻多卡**：设为 N 时，服务在启动阶段就把模型**同时加载并常驻到前 N 张可见卡**
+  （GPU0 在进程内 + GPU1..N-1 各一个常驻 worker 进程，各卡并行加载）。
+  看到启动日志 `N GPU(s) resident; ready for requests` 后才开始发任务。
+- **请求端没有 `num_gpus` 参数**（已移除）：请求体里再带 `num_gpus` 会因未知字段返回 `422`。
+- **实际生效卡数** = `min(--num-gpus, 可见卡数)`；可见卡不足时自动降级并打印 `warning`。
+  - `CUDA_VISIBLE_DEVICES=3,4,5,6 VOSR_NUM_GPUS=4` → 4 张卡全部常驻。
+  - 用 `CUDA_VISIBLE_DEVICES=3` 限成单卡 → 无论 `--num-gpus` 多大都只有 1 卡。
+- **图片忽略分片**（单帧，始终在 GPU0 上做）。
 
 ### 多卡如何工作
 
-`num_gpus>1` 的视频走**帧级数据并行**，**不重载模型**：
+视频走**帧级数据并行**，**模型在启动时一次加载、请求期零加载**：
 
 - **常驻模型永远保持加载**（进程内、GPU0），它**就是 GPU0 分片的执行者**（不会再为 GPU0 另起副本 → 不会双份显存）。
-- **GPU1..N-1 用常驻 worker 池**：每张卡一个长驻 worker 进程，**模型只加载一次**，之后跨请求复用。
-- 请求开始时按当前 `num_gpus` 确保池里有 N-1 个 worker（**num_gpus 不变 → 完全复用、零加载**；
-  变大 → 只新起缺的那几个；变小 → 复用已有子集，多余的先留着）。
+- **GPU1..N-1 用常驻 worker 池**：每张卡一个长驻 worker 进程，**启动时即加载模型**，之后跨请求复用。
 - 每个请求结束后**只释放激活、保留权重**（回到"干净加载态"），所以下一个请求立即开跑。
+- 请求期**不再按请求调整 worker 数**：分片数固定为启动时的 N（worker 意外退出会被自动补起）。
 
 实现放在 `vosr_multigpu.py`，HTTP 服务与 CLI（`--num_gpus`）共用：
 
@@ -143,15 +145,15 @@ VOSR_PORT=18303 VOSR_NUM_GPUS=4 VOSR_DTYPE=bf16 VOSR_API_KEY=sk-vosr-demo python
 - 主进程用 **JSON-lines 协议**读 worker stdout 汇总进度；worker 的日志原样转发——**不解析 tqdm/CLI 字符串**。
 - 每张卡仍是**独立进程**：干净 CUDA 上下文、故障隔离（worker 崩不影响服务）。进程退出（或 stdin EOF，如服务被 kill）即回收该卡显存。
 
-> **权衡**：常驻 worker 会一直占着各卡的模型显存（每卡 ~4GB），这是"请求间免重载"的代价。
-> 不常做多卡时，可让它按空闲回收（待实现）。
+> **权衡**：常驻 worker 会一直占着各卡的模型显存（每卡 ~4GB）。既然启动即常驻，
+> 不做多卡时就不要把 `VOSR_NUM_GPUS` 开大（用单卡启动即可）。
 
 ### 影响与代价
 
-- **首次多卡 / 每次 `num_gpus` 变大**：需要为新启的卡各加载一次模型（~17s/卡）；
-  **`num_gpus` 不变时零加载**（worker 复用），常驻模型也始终在位。
-- **常驻占用**：常驻模型（GPU0）+ 每个常驻 worker（各卡）会一直占着各自卡的模型显存（每卡 ~4GB），
-  这是"请求间免重载"的代价。缩小 `num_gpus` 后多余的 worker 会保留（暂不自动回收）。
+- **启动变慢**：多卡启动时，除 GPU0 的常驻模型外，还要为 GPU1..N-1 各加载一次模型（~17s/卡）。
+  GPU0 与各 worker 并行加载，但整体首次启动时间仍随卡数增加。
+- **常驻占用**：常驻模型（GPU0）+ 每个常驻 worker（各卡）会一直占着各自卡的模型显存（每卡 ~4GB）；
+  卡数固定，运行期不会再增/减。
 - **单卡串行队列**：多卡请求同样一次只跑一个任务（不并发多个任务）。
 - **取消只中止当前任务，不卸载模型**：取消时各分片在当前 batch 边界停止（常驻 worker 收到 `cancel` 命令后中止当前作业并保留权重），
   常驻模型与 worker 都保持加载；下一个请求直接复用，无需重载、不留孤儿。
@@ -167,7 +169,7 @@ VOSR_PORT=18303 VOSR_NUM_GPUS=4 VOSR_DTYPE=bf16 VOSR_API_KEY=sk-vosr-demo python
 
 720p→1440p，5s（152 帧），`tile_size=512, vae_tile_size=0, batch_size=8`：
 
-| `num_gpus` | 处理耗时 `elapsed_seconds` | 加速比 |
+| 分片卡数（`--num-gpus`） | 处理耗时 `elapsed_seconds` | 加速比 |
 |---|---|---|
 | 1 | 191.4s | 1.00× |
 | 2 | 132.0s | 1.45× |
@@ -175,7 +177,7 @@ VOSR_PORT=18303 VOSR_NUM_GPUS=4 VOSR_DTYPE=bf16 VOSR_API_KEY=sk-vosr-demo python
 
 1080p→4K，5s（126 帧），`tile_size=512, vae_tile_size=1024, batch_size=8`：
 
-| `num_gpus` | 处理耗时 `elapsed_seconds` | 加速比 |
+| 分片卡数（`--num-gpus`） | 处理耗时 `elapsed_seconds` | 加速比 |
 |---|---|---|
 | 1 | 395–396s | 1.00× |
 | 2 | 229–280s | 1.4–1.7×（波动较大） |
@@ -185,9 +187,9 @@ VOSR_PORT=18303 VOSR_NUM_GPUS=4 VOSR_DTYPE=bf16 VOSR_API_KEY=sk-vosr-demo python
 
 ### 怎么选
 
-- 长视频 / 追吞吐：把可见卡数拉满（`CUDA_VISIBLE_DEVICES=... VOSR_NUM_GPUS=N`，或请求里指定）。
-- 短视频：单卡或少量卡即可，多卡重载开销可能吃掉收益。
-- 想要「真单卡」、禁止请求改多卡：启动时用 `CUDA_VISIBLE_DEVICES=<单卡>` 限卡。
+- 长视频 / 追吞吐：把卡数拉满（`CUDA_VISIBLE_DEVICES=... VOSR_NUM_GPUS=N`）。
+- 短视频 / 偶尔才跑视频：单卡或少量卡即可（多卡会多占显存、多花启动加载时间）。
+- 想要「真单卡」：启动时用 `CUDA_VISIBLE_DEVICES=<单卡>` 限卡（或 `VOSR_NUM_GPUS=1`）。
 
 ## 鉴权
 
@@ -349,9 +351,9 @@ curl -sS -X POST -H "$AUTH" $BASE/v1/upscales/$UPSCALE_ID/cancel | python -m jso
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"source":"preset/datasets/inp_data/Nikon_024_LR4.png","scale":4,"tile_size":512}' $BASE/v1/upscales | python -m json.tool
 
-# 视频，2 卡帧级并行（可选：覆盖启动时的默认；不写则用 --num-gpus/VOSR_NUM_GPUS 的默认值）
+# 视频（分片卡数由服务端启动参数 VOSR_NUM_GPUS 决定；请求体不再有 num_gpus）
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"source":"preset/datasets/videos/36s.mp4","scale":2,"num_gpus":2,"tile_size":512,"batch_size":8}' \
+  -d '{"source":"preset/datasets/videos/36s.mp4","scale":2,"tile_size":512,"batch_size":8}' \
   $BASE/v1/upscales  | python -m json.tool
 ```
 
@@ -367,7 +369,6 @@ curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
   "tile_size": 512,          // 可选，覆盖默认；QUALITY 关键项（512≈训练分辨率）
   "vae_tile_size": 0,        // 可选，0/None=全图更快（多 batch 视频也推荐）；仅高分辨率大 batch OOM 时设 1024
   "batch_size": 8,           // 可选，每批帧数（视频）；显存随 batch×分辨率增长
-  "num_gpus": 1,             // 可选，视频帧级多卡数；图片忽略
   "align_method": "wavelet", // wavelet / adain / nofix
   "encoder": "auto"          // auto / libx264 / nvenc（视频）
 }
@@ -375,8 +376,8 @@ curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
 
 - **图片**（`.png/.jpg/.jpeg/.bmp/.tif/.tiff/.webp`）→ 输出 PNG（`image.upscale`）。
 - **视频**（`.mp4/.mov/.mkv/.avi/.webm/...`）→ 输出 MP4（`video.upscale`）。
-- `num_gpus > 1` 时视频按帧分片到多张卡（复用 `inference_vosr_onestep_pipeline.py --num_gpus`），
-  完成度高但需 ffmpeg 拼接；`1` 时用常驻单卡路径（最快启动、无重载）。
+- 视频分片卡数由服务端 `--num-gpus` / `VOSR_NUM_GPUS` 在启动时决定（帧级并行 + ffmpeg 拼接）；
+  请求体**不接受** `num_gpus`，带该字段会返回 `422`（未知字段）。N=1 时走常驻单卡路径。
 - 未提供 `file_id` 或 `source` 之一、或同时提供，返回 `400`。
 
 ### 任务对象
@@ -399,7 +400,7 @@ curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
   "queue_position": 1,
   "request": {
     "kind": "video", "scale": 2.0, "seed": 42, "tile_size": 512, "vae_tile_size": 0,
-    "batch_size": 8, "align_method": "wavelet", "encoder": "auto", "num_gpus": 1,
+    "batch_size": 8, "align_method": "wavelet", "encoder": "auto",
     "source_name": "bg_video.mp4",
     "source_width": 1280, "source_height": 720,
     "source_frames": 822, "source_fps": 29.964, "source_duration_seconds": 27.433,
@@ -476,10 +477,10 @@ upscale_{输入指纹32hex}_{6位随机hex}_{scale}x
   「[视频帧间闪烁的根因与修复](#视频帧间闪烁的根因与修复batch-consistent-vae-上采样)」。
 - **图片与视频统一入口**：按 `source`/上传文件扩展名自动识别，任务对象里的 `kind` 标明
   （`image`/`video`），`object` 相应为 `image.upscale`/`video.upscale`。
-- **单卡常驻**：服务在首个可见 GPU 上常驻一份模型，图片与单卡视频直接复用（无重载）；
-  视频请求 `num_gpus>1` 时才改为多进程分片（每 worker 重新加载，长视频摊薄后更快）。
-- **多卡**：`num_gpus>1`（或环境 `VOSR_NUM_GPUS>1`）时，按帧把视频切给 N 张卡，
-  用 ffmpeg 拼接、接回音轨；取消会连同子进程一起终止（进程组 kill），不留孤儿。
+- **单卡常驻**：服务在首个可见 GPU 上常驻一份模型，图片与单卡视频直接复用（无重载）。
+- **多卡**：`--num-gpus` / `VOSR_NUM_GPUS>1` 时，**启动阶段**就在 N 张卡上各常驻一份模型
+  （GPU0 进程内 + GPU1..N-1 常驻 worker 进程），视频按帧切给 N 张卡，用 ffmpeg 拼接、接回音轨；
+  取消会连同子进程一起终止（进程组 kill），不留孤儿。**卡数只由服务端启动参数决定，请求端不可改**。
 - **单卡串行执行**：多个任务排队顺序处理，避免并发采样导致 CUDA OOM。
 - 取消**立即生效**：`POST .../cancel` 立刻返回 `cancelled`；常驻路径在 batch 边界中断，
   多卡路径直接终止子进程组。

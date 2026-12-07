@@ -7,8 +7,9 @@
   - OpenAI 兼容风格 API：/v1/files 上传、/v1/upscales 提交/查询/取消/下载；
   - Bearer Token 鉴权（设置 VOSR_API_KEY 后启用）；
   - 异步排队、单卡串行推理；输出用 ffmpeg 编码并保留原视频音轨；
-  - 多卡：GPU0 的 shard 用常驻模型在进程内推理，GPU1..N-1 用常驻 worker 池
-    （模型只加载一次，num_gpus 不变时跨请求复用），详见 vosr_multigpu.py；
+  - 多卡：启动时按 --num-gpus / VOSR_NUM_GPUS 把模型**同时常驻到所有分片卡**（GPU0 进程内
+    + GPU1..N-1 常驻 worker 池，启动即并行加载）；卡数只由服务端启动参数决定，请求端不可覆盖，
+    详见 vosr_multigpu.py；
   - 逐帧独立超分（VOSR2 无时序模块），输出帧数 == 输入帧数。
 
 推理参数沿用脚本默认：one-step（infer_steps=1）、bf16 DiT、tile 分块。
@@ -121,7 +122,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=int(_env("VOSR_SEED", "42")),
                    help="default random seed; request field `seed` overrides (env VOSR_SEED)")
     p.add_argument("--num-gpus", type=int, default=int(_env("VOSR_NUM_GPUS", "1")),
-                   help="default frame-level sharding for video; 1=resident single GPU (env VOSR_NUM_GPUS)")
+                   help="frame-level sharding width for video; models are resident on that many "
+                        "GPUs from startup (1=single GPU; env VOSR_NUM_GPUS)")
     p.add_argument("--max-queue", type=int, default=int(_env("VOSR_MAX_QUEUE", "8")),
                    help="max queued jobs (env VOSR_MAX_QUEUE)")
     p.add_argument("--model-name", default=_env("VOSR_MODEL_NAME", "VOSR2-1.4B-OneStep"),
@@ -403,6 +405,16 @@ def _visible_gpus() -> list[int]:
         return list(range(len(devs)))  # indices are remapped by CUDA itself
     n = torch.cuda.device_count() if torch.cuda.is_available() else 0
     return list(range(n))
+
+
+def _effective_ngpu() -> int:
+    """Frame-level sharding width actually used by every video job.
+
+    Fixed by the server at startup (``--num-gpus`` / ``VOSR_NUM_GPUS``) and
+    clamped to the number of visible GPUs. Requests cannot override it.
+    """
+    visible = len(_visible_gpus())
+    return max(1, min(int(NUM_GPUS), visible)) if visible else 1
 
 
 def _has_audio(path: Path) -> bool:
@@ -836,6 +848,7 @@ class Worker:
         self.runtimes: list[VOSRRuntime] = []
         self.runner_task: Optional["asyncio.Task"] = None
         self.pool: Any = None
+        self.ngpu: int = 1
         self.load_jobs()
 
     @property
@@ -959,18 +972,43 @@ class Worker:
         loop = asyncio.get_running_loop()
         gpus = _visible_gpus()
         primary = gpus[0] if gpus else 0
-        logger.info("loading resident runtime on GPU index %d (multi-GPU videos shard to GPUs 1..)",
-                    primary)
-        self.runtimes = await loop.run_in_executor(None, lambda: [VOSRRuntime(primary)])
-        # Persistent per-GPU workers for multi-GPU video (GPU1..); loaded once and
-        # reused while num_gpus is unchanged. GPU0's shard runs in-process on the
-        # resident model, so it stays loaded and is never released.
+        ngpu = _effective_ngpu()
+        if ngpu != NUM_GPUS:
+            logger.warning("VOSR_NUM_GPUS=%d but only %d GPU(s) visible; sharding with %d",
+                           NUM_GPUS, len(gpus), ngpu)
+        self.ngpu = ngpu
+        logger.info("loading resident model on GPU index %d; %d GPU(s) resident at startup "
+                    "(frame-level video sharding fixed by --num-gpus/VOSR_NUM_GPUS)",
+                    primary, ngpu)
+
         import vosr_multigpu as mg
 
         def _base_cfg() -> dict:
             return mg.build_config(checkpoint=str(CKPT), dtype=DTYPE, codec="mp4v",
                                    num_gpus=1, source="/dev/null", output="/tmp/_vosr_pool")
+
+        # Persistent per-GPU workers for GPU1..: each loads its model once at
+        # startup and then serves every job, releasing only activations between
+        # them. GPU0's shard runs in-process on the resident model, so it stays
+        # loaded and is never released.
         self.pool = mg.WorkerPool(_base_cfg(), core._visible_gpus()[1:], log=logger.info)
+
+        async def _load_resident() -> None:
+            self.runtimes = await loop.run_in_executor(None, lambda: [VOSRRuntime(primary)])
+
+        async def _load_workers() -> None:
+            if ngpu > 1:
+                await loop.run_in_executor(None, self.pool.ensure, ngpu - 1)
+
+        # Load GPU0's resident model and the GPU1.. workers concurrently, so all
+        # shard cards become resident in parallel instead of one after another.
+        try:
+            await asyncio.gather(_load_resident(), _load_workers())
+        except BaseException:
+            # Failed startup must not leave half-loaded worker processes behind.
+            self.pool.close()
+            raise
+        logger.info("%d GPU(s) resident; ready for requests", ngpu)
         self.runner_task = asyncio.create_task(self.run_loop())
 
     async def stop(self) -> None:
@@ -1038,7 +1076,7 @@ class Worker:
                 "seed": request.seed if request.seed is not None else DEFAULT_SEED,
                 "tile_size": request.tile_size, "vae_tile_size": request.vae_tile_size,
                 "batch_size": request.batch_size, "align_method": request.align_method,
-                "encoder": request.encoder, "num_gpus": request.num_gpus,
+                "encoder": request.encoder,
                 "source_name": source.name,
                 "source_width": info["width"], "source_height": info["height"],
                 "source_frames": _frames, "source_fps": _fps,
@@ -1129,8 +1167,9 @@ class Worker:
         batch_size = request.get("batch_size")
         align_method = str(request.get("align_method", "wavelet"))
         encoder = str(request.get("encoder", "auto"))
-        ngpu_req = int(request.get("num_gpus") or NUM_GPUS)
-        ngpu = max(1, min(ngpu_req, max(1, len(_visible_gpus()))))
+        # Frame-level sharding is fixed by the server at startup; requests cannot
+        # change it (no request-side num_gpus). Clamped to visible GPUs.
+        ngpu = _effective_ngpu()
 
         # Single, detailed params line per job (effective tile/vae/batch/gpu shown).
         try:
@@ -1254,8 +1293,6 @@ class UpscaleRequest(BaseModel):
     tile_size: Optional[int] = Field(default=None, ge=0, le=4096)
     vae_tile_size: Optional[int] = Field(default=None, ge=0, le=8192)
     batch_size: Optional[int] = Field(default=None, ge=1, le=64)
-    num_gpus: Optional[int] = Field(default=None, ge=1, le=16,
-                                    description="视频帧级多卡并行的卡数；图片忽略。默认取服务端 VOSR_NUM_GPUS。")
     align_method: Literal["wavelet", "adain", "nofix"] = "wavelet"
     encoder: Literal["auto", "libx264", "nvenc"] = "auto"
 
@@ -1332,7 +1369,8 @@ async def health():
     queued = sum(1 for item in worker.jobs.values() if item.get("status") == "queued")
     return {
         "status": "ok", "service": "vosr", "model": MODEL_NAME, "mode": "resident",
-        "resident": worker.runtime is not None, "active": active, "queued": queued,
+        "resident": worker.runtime is not None, "num_gpus": worker.ngpu,
+        "active": active, "queued": queued,
         "max_queue": MAX_QUEUE, "scales": [1.0, 8.0], "auth": bool(API_KEY),
         "jobs": worker.summaries(),
     }

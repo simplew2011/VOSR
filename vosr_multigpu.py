@@ -6,10 +6,12 @@ Two deployment modes share one implementation:
   worker process per GPU (`python -m vosr_multigpu <cfg.json>`), concatenated at
   the end. The parent has no resident model.
 
-* **Server** (`infer_server.py`, `num_gpus>1`): the resident model (GPU0) serves
-  the GPU0 shard *in-process*, and GPUs 1..N-1 are a **persistent worker pool**
-  (`python -m vosr_multigpu --server <base.json>`): each worker loads its model
-  once and then serves many jobs, releasing only activations between jobs.
+* **Server** (`infer_server.py`, `VOSR_NUM_GPUS>1`): the resident model (GPU0)
+  serves the GPU0 shard *in-process*, and GPUs 1..N-1 are a **persistent worker
+  pool** (`python -m vosr_multigpu --server <base.json>`). Every worker is spawned
+  and loads its model **at server startup**, then serves all jobs, releasing only
+  activations between them. The shard count is fixed by the server's startup
+  config — requests cannot change it.
 
 The shard worker is the plain function :func:`run_video_segment`; progress and
 completion travel as JSON lines on stdout (workers' own logs pass through), so
